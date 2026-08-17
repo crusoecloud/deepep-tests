@@ -1,0 +1,149 @@
+# DeepEP NGC 26.06 + NVSHMEM (parameterized) + ported IBGDA RC-QP fix (from upstream PR #696)
+#
+# NGC 26.06 + NVSHMEM >=3.5 hard-crashes on inter-node RDMA/IBGDA (dispatch
+# timeout / illegal memory access / misaligned address) because NVSHMEM 3.5.19
+# changed RC-QP allocation order from PE-major to QP-major/PE-interleaved, and
+# DeepEP's index formula must match whichever order the loaded NVSHMEM uses —
+# reproduces reliably at num_sms=48/num_qps_per_rank=24.
+# Details/provenance: upstream issue #707, upstream PR #696
+# (github.com/deepseek-ai/DeepEP/pull/696, not yet merged as of 2026-08-09).
+#
+# #696 targets DeepEP's main/EPv2 file layout, which differs from hybrid-ep's
+# (csrc/kernels/ibgda_device.cuh + csrc/kernels/runtime.cu) — ported by hand
+# below rather than checking out main, since hybrid-ep has diverged too far
+# (enable_shrink, disable_nvlink_for_normal_mode, etc).
+#
+# Build args:
+#   GPU_TARGET       h200 | b200   (required — no default, must be explicit)
+#   NVSHMEM_VERSION  NVSHMEM PyPI wheel version (default 3.6.5, the NGC 26.06
+#                    floor). >=3.5 should work with the fix below; 3.6.5 and
+#                    3.7.1 are the versions actually validated so far.
+#   MAX_JOBS         parallel nvcc jobs (default 4, raise if RAM allows)
+#
+# Examples:
+#   docker build -f Dockerfile.ngc2606 --build-arg GPU_TARGET=b200 -t deepep:b200-ngc2606-nvshmem365-ibgdafix .
+#   docker build -f Dockerfile.ngc2606 --build-arg GPU_TARGET=b200 --build-arg NVSHMEM_VERSION=3.7.1 -t deepep:b200-ngc2606-nvshmem371-ibgdafix .
+
+ARG GPU_TARGET
+ARG NVSHMEM_VERSION=3.6.5
+ARG MAX_JOBS=4
+
+FROM nvcr.io/nvidia/pytorch:26.06-py3
+
+ARG GPU_TARGET
+ARG NVSHMEM_VERSION
+ARG MAX_JOBS
+
+# Validate GPU_TARGET early so the error is obvious
+RUN if [ "$GPU_TARGET" != "h200" ] && [ "$GPU_TARGET" != "b200" ]; then \
+      echo "ERROR: GPU_TARGET must be 'h200' or 'b200', got: '$GPU_TARGET'"; \
+      exit 1; \
+    fi
+
+# ---- System dependencies ----
+# Full apt-get upgrade first: container scanning flags CVEs across ~90
+# base-image OS packages (openssl, gnupg, git, glibc, curl, binutils, ...).
+# Runs before any CUDA/NVSHMEM/DeepEP step below, all of which are pip
+# wheels or manual builds outside apt — so this can't touch the CUDA
+# toolkit or PyTorch, and DeepEP's .so ends up linked against the upgraded
+# (not the stale) libc/libssl, which is the safer order anyway.
+RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
+    libibverbs-dev \
+    librdmacm-dev \
+    rdma-core \
+    ibverbs-utils \
+    infiniband-diags \
+    libmlx5-1 \
+    wget \
+    xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+# ---- GDRCopy v2.5 (lib only; test binaries require compute_60 which CUDA 13 rejects) ----
+ADD https://github.com/NVIDIA/gdrcopy/archive/refs/tags/v2.5.tar.gz /tmp/gdrcopy.tar.gz
+RUN tar -xzf /tmp/gdrcopy.tar.gz -C /tmp/ && \
+    cd /tmp/gdrcopy-2.5/ && \
+    make -j$(nproc) prefix=/opt/gdrcopy CUDA=/usr/local/cuda lib lib_install && \
+    rm -rf /tmp/gdrcopy-2.5 /tmp/gdrcopy.tar.gz
+
+# ---- NVSHMEM via PyPI (version parameterized — see header note) ----
+RUN pip install nvidia-nvshmem-cu13==${NVSHMEM_VERSION}
+
+# NGC 26.06 bakes in its own NVSHMEM 3.6.5 host lib, which the linker resolves
+# ahead of the pip wheel's at runtime — this fixes it for `docker run`. K8s
+# deployments must also `export LD_LIBRARY_PATH=...` in the pod runtime script,
+# since something resets it before the pod shell starts.
+ENV LD_LIBRARY_PATH="/usr/local/lib/python3.12/dist-packages/nvidia/nvshmem/lib:${LD_LIBRARY_PATH}"
+
+# ---- DeepEP (HEAD of hybrid-ep branch) ----
+WORKDIR /workspace
+RUN git clone --branch hybrid-ep --depth 1 https://github.com/deepseek-ai/DeepEP.git
+
+# ---- Port upstream PR #696's IBGDA RC-QP layout fix onto hybrid-ep ----
+# See header comment for root-cause/provenance. configs.cuh just needs one
+# small, unrelated __CUDACC_RDC__ guard (a separate multiple-definition fix),
+# so it's patched inline here rather than kept as a standalone file.
+RUN cd /workspace/DeepEP/csrc/kernels && \
+    python3 - <<'PYEOF'
+with open('configs.cuh') as f:
+    configs = f.read()
+anchor = '#define __CUDACC_RDC__ // NOLINT(*-reserved-identifier)\n#endif\n'
+assert anchor in configs, 'configs.cuh anchor not found — hybrid-ep source has drifted, patch needs re-verification'
+insertion = anchor + (
+    '\n// Ensure proper extern declarations for NVSHMEM device symbols.\n'
+    '#ifndef DISABLE_NVSHMEM\n'
+    '#ifndef __CUDACC_RDC__\n'
+    '#define __CUDACC_RDC__ // NOLINT(*-reserved-identifier)\n'
+    '#endif\n'
+    '#endif\n'
+)
+configs = configs.replace(anchor, insertion, 1)
+with open('configs.cuh', 'w') as f:
+    f.write(configs)
+print('configs.cuh patched.')
+PYEOF
+
+# ibgda_device.cuh and runtime.cu are substantial, review-worthy changes (the
+# actual RC-QP indexing fix) — kept as complete, standalone files in
+# ibgda-rc-qp-fix/ instead of a runtime string-patch, so they can be diffed
+# and reviewed directly rather than reconstructed from a Python patch script.
+# Each file's own header comment documents its exact provenance/PR reference.
+COPY ibgda-rc-qp-fix/ibgda_device.cuh /workspace/DeepEP/csrc/kernels/ibgda_device.cuh
+COPY ibgda-rc-qp-fix/runtime.cu /workspace/DeepEP/csrc/kernels/runtime.cu
+
+ENV MAX_JOBS=${MAX_JOBS}
+
+# NVSHMEM device headers need CCCL's <cuda/std/tuple> which isn't on the
+# default include path with CUDA 13 on x86_64.
+ENV CPLUS_INCLUDE_PATH="/usr/local/cuda/targets/x86_64-linux/include/cccl"
+
+# ---- Build DeepEP with target-specific CUDA arch and TMA flags ----
+RUN cd /workspace/DeepEP && \
+    if [ "$GPU_TARGET" = "b200" ]; then \
+      # B200 (sm_100): patch out the guard in setup.py that forces
+      # DISABLE_AGGRESSIVE_PTX_INSTRS=1 for any arch != "9.0", then build
+      # with TMA enabled (DISABLE_AGGRESSIVE_PTX_INSTRS=0).
+      sed -i \
+        -e 's/assert int(os.getenv(.DISABLE_AGGRESSIVE_PTX_INSTRS., 1)) == 1/pass  # patched for sm_100/' \
+        -e "s/if os.environ\['TORCH_CUDA_ARCH_LIST'\].strip() != '9.0':/if False:  # patched: allow aggressive PTX for sm_100/" \
+        setup.py && \
+      TORCH_CUDA_ARCH_LIST="10.0" DISABLE_AGGRESSIVE_PTX_INSTRS=0 \
+        python setup.py build_ext --inplace && \
+      TORCH_CUDA_ARCH_LIST="10.0" DISABLE_AGGRESSIVE_PTX_INSTRS=0 \
+        pip install --no-build-isolation -e .; \
+    else \
+      # H200 (sm_90): TMA works natively, no patching needed.
+      TORCH_CUDA_ARCH_LIST="9.0" \
+        python setup.py build_ext --inplace && \
+      TORCH_CUDA_ARCH_LIST="9.0" \
+        pip install --no-build-isolation -e .; \
+    fi
+
+LABEL maintainer="Crusoe Cloud SE Team"
+LABEL deepep.gpu_target="${GPU_TARGET}"
+LABEL nvshmem.version="${NVSHMEM_VERSION}"
+LABEL gdrcopy.version="v2.5"
+LABEL ngc.base="26.06-py3"
+LABEL license="MIT"
+LABEL org.opencontainers.image.licenses="MIT"
+
+WORKDIR /workspace/DeepEP
